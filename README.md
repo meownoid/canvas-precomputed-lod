@@ -57,6 +57,15 @@ The processor generates only tiers smaller than the original. A 1500-pixel image
 
 Rerun after adding cards or editing images. The processor reuses shared assets, regenerates changed images, and repairs missing or corrupt variants. If an original becomes animated, it replaces its previews. Unchanged reruns and dry runs write nothing.
 
+To regenerate all LODs for the current canvases and remove obsolete generated WebPs and manifests, run with `--rebuild`:
+
+```sh
+obsidian-prepare-lods /path/to/vault --rebuild --dry-run
+obsidian-prepare-lods /path/to/vault --rebuild
+```
+
+Rebuild uses the old manifests to find the original images. It removes obsolete files after applying the new LODs and canvas updates. Keep Obsidian closed and sync paused throughout the rebuild. Older canvas backups and links that point directly to removed LODs may require a pre-rebuild vault backup.
+
 Exit codes: `0` success, `1` processing errors, `2` invalid arguments/setup.
 
 Terminal output dims detailed progress and colors informational messages cyan, successful results green, skips yellow, and errors red. The final line reports the processing totals. Redirected output stays plain by default. Use `--color always` to force color or `--color never` to disable it. Auto mode also respects nonempty `NO_COLOR` and `TERM=dumb`.
@@ -72,7 +81,7 @@ attachments/lod/
 .canvas-lod-backups/<run-id>/Boards/Example.canvas
 ```
 
-The plugin caches manifests across views until they change. Old assets and mappings remain to support delayed sync and interrupted runs; cleanup is manual.
+The plugin caches manifests across views until they change. Regular runs retain old assets and mappings to support delayed sync and interrupted runs.
 
 Allow space for staged variants, manifests, backups, and canvas rewrites. Preparation or validation errors leave the vault unchanged. The processor skips unsupported images, but missing originals, invalid manifests, or broken provenance block changes. It never uses generated images as originals, even without metadata.
 

@@ -26,6 +26,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
+        "--rebuild", action="store_true", help="regenerate LODs and remove obsolete variants and manifests"
+    )
+    parser.add_argument(
         "--color",
         choices=("auto", "always", "never"),
         default="auto",
@@ -37,7 +40,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         sizes = tuple(int(part.strip()) for part in args.sizes.split(","))
         settings = Settings(sizes, args.quality)  # type: ignore[arg-type]
-        processor = Processor(args.vault, args.lod_dir, settings, args.dry_run, output.log, workers=args.workers)
+        processor = Processor(
+            args.vault, args.lod_dir, settings, args.dry_run, output.log, workers=args.workers, rebuild=args.rebuild
+        )
         return 1 if processor.run().failed else 0
     except (OSError, ValueError) as exc:
         errors.log(MessageType.ERROR, str(exc))

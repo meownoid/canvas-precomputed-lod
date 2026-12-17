@@ -70,6 +70,18 @@ class TerminalTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
+    def test_rebuild_flag_previews_then_removes_unreferenced_generated_output(self):
+        with tempfile.TemporaryDirectory() as vault, patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            relative = f"attachments/lod/assets/{'0' * 32}/500.webp"
+            obsolete = Path(vault) / relative
+            obsolete.parent.mkdir(parents=True)
+            obsolete.write_bytes(b"abandoned output")
+            self.assertEqual(main([vault, "--rebuild", "--dry-run"]), 0)
+            self.assertIn(f"Would remove {relative}", stdout.getvalue())
+            self.assertTrue(obsolete.is_file())
+            self.assertEqual(main([vault, "--rebuild"]), 0)
+            self.assertFalse(obsolete.parent.exists())
+
     def test_dry_run_color_modes(self):
         with tempfile.TemporaryDirectory() as vault:
             for mode in ("auto", "always", "never"):

@@ -278,6 +278,98 @@ class ProcessorTests(unittest.TestCase):
         self.assertEqual((stats.generated, stats.changed), (3, 1))
         self.assertEqual(self.snapshot(), initial)
 
+    def test_rebuild_regenerates_live_assets_and_removes_obsolete_output(self):
+        for name in ("shared.png", "kept.png", "removed.png", "deleted.png"):
+            self.image(name, size=(80, 40))
+        kept = self.canvas("Kept.canvas", ["shared.png", "kept.png", "removed.png"])
+        moved = self.canvas("Before.canvas", ["shared.png"])
+        deleted = self.canvas("Deleted.canvas", ["shared.png", "deleted.png"])
+        settings = lod.Settings((8, 16, 32))
+        lod_dir = "Media/LOD"
+        options = {"settings": settings, "lod_dir": lod_dir, "workers": 2}
+        _, stats = self.run_processor(**options)
+        self.assertEqual((stats.generated, stats.failed), (12, 0))
+
+        raw = json.loads(kept.read_bytes())
+        raw["nodes"].pop()
+        kept.write_bytes(lod.json_bytes(raw))
+        moved.rename(self.vault / "Moved.canvas")
+        deleted.unlink()
+        custom_file = self.vault / lod_dir / "keep.txt"
+        custom_file.write_text("user file")
+        initial = self.snapshot()
+
+        with patch.object(lod, "atomic_write", side_effect=AssertionError("unexpected write")):
+            _, preview = self.run_processor(**options, rebuild=True, dry_run=True)
+        self.assertEqual((preview.generated, preview.reused, preview.failed), (6, 0, 0))
+        self.assertEqual(self.snapshot(), initial)
+
+        _, stats = self.run_processor(**options, rebuild=True)
+        self.assertEqual((stats.generated, stats.reused, stats.changed, stats.failed), (6, 0, 0, 0))
+        manifest = self.manifest("Kept.canvas", lod_dir)
+        assets = manifest["assets"]
+        self.assertEqual({asset["original"]["path"] for asset in assets.values()}, {"shared.png", "kept.png"})
+        self.assertEqual(
+            set(self.manifest("Moved.canvas", lod_dir)["assets"]),
+            {asset_id for asset_id, asset in assets.items() if asset["original"]["path"] == "shared.png"},
+        )
+        expected_variants = {variant["path"] for asset in assets.values() for variant in asset["variants"]}
+        observed_variants = {path.relative_to(self.vault).as_posix() for path in (self.vault / lod_dir).rglob("*.webp")}
+        self.assertEqual(observed_variants, expected_variants)
+        self.assertFalse((self.vault / lod_dir / "canvases/Before.canvas").exists())
+        self.assertFalse((self.vault / lod_dir / "canvases/Deleted.canvas").exists())
+        self.assertEqual(custom_file.read_text(), "user file")
+        backups = {path: value for path, value in initial.items() if path.startswith(".canvas-lod-backups/")}
+        self.assertTrue(backups)
+        final = self.snapshot()
+        self.assertEqual({path: final[path] for path in backups}, backups)
+
+    def test_rebuild_keeps_old_provenance_and_assets_until_all_canvas_writes_succeed(self):
+        self.image(size=(80, 40))
+        first = self.canvas("First.canvas")
+        second = self.canvas("Second.canvas")
+        self.run_processor(settings=lod.Settings((8, 16, 32)), workers=1)
+        initial = second.read_bytes()
+        old_asset = next(iter(self.manifest("Second.canvas")["assets"].values()))
+        old_variants = [self.vault / variant["path"] for variant in old_asset["variants"]]
+        write = lod.atomic_write
+
+        def failing_write(path, data, before_replace=None):
+            if path == second.resolve():
+                raise OSError("simulated second canvas write failure")
+            write(path, data, before_replace)
+
+        options = {"settings": lod.Settings((10, 20, 40)), "workers": 1, "rebuild": True}
+        with patch.object(lod, "atomic_write", side_effect=failing_write):
+            _, stats = self.run_processor(**options)
+        self.assertEqual((stats.changed, stats.failed), (1, 1))
+        self.assertNotEqual(first.read_bytes(), initial)
+        self.assertEqual(second.read_bytes(), initial)
+        self.assertTrue(all(path.is_file() for path in old_variants))
+        self.assertEqual(len(self.manifest("Second.canvas")["assets"]), 2)
+
+        _, stats = self.run_processor(**options)
+        self.assertEqual((stats.changed, stats.failed), (1, 0))
+        self.assertEqual(len(self.manifest("First.canvas")["assets"]), 1)
+        self.assertEqual(len(self.manifest("Second.canvas")["assets"]), 1)
+        self.assertTrue(all(not path.exists() for path in old_variants))
+
+    def test_rebuild_keeps_obsolete_output_if_canvas_appears_during_apply(self):
+        self.image(size=(80, 40))
+        canvas = self.canvas()
+        self.run_processor(settings=lod.Settings((8, 16, 32)), workers=1)
+        original_canvas = canvas.read_bytes()
+        old_variant = self.vault / json.loads(original_canvas)["nodes"][0]["file"]
+
+        def log(kind, message):
+            if kind is MessageType.SUCCESS and message.startswith("Rewrote "):
+                (self.vault / "Restored.canvas").write_bytes(original_canvas)
+
+        _, stats = self.run_processor(settings=lod.Settings((10, 20, 40)), workers=1, rebuild=True, log=log)
+        self.assertEqual((stats.changed, stats.failed), (1, 1))
+        self.assertTrue(old_variant.is_file())
+        self.assertEqual(len(self.manifest()["assets"]), 2)
+
     def test_shared_original_and_equal_basenames(self):
         self.image("one/photo.png")
         self.image("two/photo.png")

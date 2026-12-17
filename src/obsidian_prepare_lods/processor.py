@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -64,6 +65,10 @@ def short_hash(data: bytes) -> str:
 
 def generated_path(path: str) -> bool:
     return re.search(r"(?:^|/)assets/[0-9a-f]{32}/[0-9]+\.webp$", path) is not None
+
+
+def raise_walk_error(error: OSError) -> None:
+    raise error
 
 
 def json_bytes(value: Any, indent: str | int = 2) -> bytes:
@@ -275,6 +280,7 @@ def prepare_image(
     known: tuple[Asset, ...],
     staging: Path | None,
     min_image_bytes: int,
+    rebuild: bool,
 ) -> PreparedImage:
     # Each process owns its Pillow warning filters, image buffers, and counters.
     messages: list[tuple[MessageType, str]] = []
@@ -287,6 +293,7 @@ def prepare_image(
         workers=1,
         staging=staging,
         min_image_bytes=min_image_bytes,
+        rebuild=rebuild,
     )
     processor.known = {asset.asset_id: asset for asset in known}
     try:
@@ -309,6 +316,7 @@ class Processor:
         staging: Path | None = None,
         min_canvas_bytes: int = MIN_CANVAS_BYTES,
         min_image_bytes: int = MIN_IMAGE_BYTES,
+        rebuild: bool = False,
     ) -> None:
         if type(workers) is not int or workers < 1:
             raise ProcessingError("workers must be a positive integer")
@@ -320,6 +328,7 @@ class Processor:
         self.lod_dir = vault_path(lod_dir)
         if any(part.startswith(".") for part in self.lod_dir.split("/")):
             raise ProcessingError("the LOD folder must be visible to Obsidian and sync")
+        self.rebuild = rebuild
         self.inside(self.lod_dir)
         self.settings, self.dry_run = settings, dry_run
         self.log = log if log is not None else TerminalOutput(sys.stdout, "never").log
@@ -329,6 +338,7 @@ class Processor:
         self.min_image_bytes = min_image_bytes
         self.stats = Stats()
         self.manifests: dict[str, Manifest] = {}
+        self.rebuilt_manifests: dict[str, Manifest] = {}
         self.invalid_manifests: set[str] = set()
         self.known: dict[str, Asset] = {}
         self.aliases: dict[str, str] = {}
@@ -340,8 +350,11 @@ class Processor:
 
     def inside(self, relative: str) -> Path:
         path = self.vault / vault_path(relative)
-        if not path.resolve().is_relative_to(self.vault):
+        resolved = path.resolve()
+        if not resolved.is_relative_to(self.vault):
             raise ProcessingError(f"path leaves vault through a symlink: {relative}")
+        if self.rebuild and resolved != path and path.is_relative_to(self.vault / self.lod_dir):
+            raise ProcessingError(f"rebuild output path uses a symlink: {relative}")
         return path
 
     def manifest_relative(self, canvas: str) -> str:
@@ -361,7 +374,7 @@ class Processor:
         root = self.inside(f"{self.lod_dir}/canvases")
         if not root.exists():
             return
-        for folder, dirs, files in os.walk(root, followlinks=False):
+        for folder, dirs, files in os.walk(root, onerror=raise_walk_error if self.rebuild else None, followlinks=False):
             dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink())
             if "lod.json" not in files:
                 continue
@@ -389,7 +402,9 @@ class Processor:
 
     def canvases(self) -> list[Path]:
         result = []
-        for folder, dirs, files in os.walk(self.vault, followlinks=False):
+        for folder, dirs, files in os.walk(
+            self.vault, onerror=raise_walk_error if self.rebuild else None, followlinks=False
+        ):
             dirs[:] = sorted(
                 d
                 for d in dirs
@@ -403,8 +418,13 @@ class Processor:
     def variant_valid(self, variant: Variant) -> bool:
         try:
             path = self.inside(variant.path)
-            if self.staging is not None and (self.staging / variant.path).exists():
-                path = self.staging / variant.path
+            staged = self.staging / variant.path if self.staging is not None else None
+            if self.rebuild:
+                if staged is None:
+                    return False
+                path = staged
+            elif staged is not None and staged.exists():
+                path = staged
             with Image.open(path) as image:
                 if (
                     image.format != "WEBP"
@@ -425,6 +445,8 @@ class Processor:
             return self.prepared[original]
         self.log(MessageType.DETAIL, f"Checking {original}")
         path = self.inside(original)
+        if self.rebuild and path.resolve().is_relative_to(self.vault / self.lod_dir):
+            raise ProcessingError(f"original resolves inside the LOD folder: {original}")
         if path.stat().st_size <= self.min_image_bytes:
             self.stats.skipped += 1
             self.prepared[original] = None
@@ -569,8 +591,6 @@ class Processor:
         raw = parse_json(snapshot)
         if not isinstance(raw, dict) or ("nodes" in raw and not isinstance(raw["nodes"], list)):
             raise ProcessingError("canvas must be an object with an optional nodes array")
-        if not self.select_canvas(relative, raw):
-            return None
         return CanvasSnapshot(path, snapshot, raw)
 
     def prepare_images(self, canvases: list[CanvasSnapshot]) -> None:
@@ -607,6 +627,7 @@ class Processor:
                     tuple(known.get(original, ())),
                     self.staging,
                     self.min_image_bytes,
+                    self.rebuild,
                 )
                 pending[future] = original
             for completed, future in enumerate(as_completed(pending), 1):
@@ -632,8 +653,7 @@ class Processor:
         relative = path.relative_to(self.vault).as_posix()
         manifest_relative = self.manifest_relative(relative)
         updated = deepcopy(canvas.raw)
-        prior = self.manifests.get(relative)
-        manifest = Manifest(relative, dict(prior.assets) if prior else {})
+        manifest = Manifest(relative)
         changed = False
         for node in updated.get("nodes", []):
             if not isinstance(node, dict):
@@ -657,9 +677,13 @@ class Processor:
                 self.log(MessageType.SKIP, f"{relative} node {node.get('id', '?')}: {exc}")
             except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
                 self.error(f"{relative} node {node.get('id', '?')}", exc)
-        # Retain historical mappings so existing references survive an interrupted apply.
-        if manifest.assets:
-            self.write_if_changed(manifest_relative, json_bytes(manifest.to_json()))
+        if self.rebuild and manifest.assets:
+            self.rebuilt_manifests[relative] = manifest
+        # Keep historical mappings until all canvas rewrites have succeeded.
+        prior = self.manifests.get(relative)
+        combined = Manifest(relative, prior.assets | manifest.assets) if prior else manifest
+        if combined.assets:
+            self.write_if_changed(manifest_relative, json_bytes(combined.to_json()))
         if not changed:
             return
         if not self.dry_run:
@@ -671,11 +695,12 @@ class Processor:
         self.canvas_updates.append(canvas)
         self.log(MessageType.INFO, f"{'Would rewrite' if self.dry_run else 'Staged'} {relative}")
 
-    def check_canvas_unchanged(self, canvas: CanvasSnapshot) -> None:
+    def check_canvas_unchanged(self, canvas: CanvasSnapshot, expected: bytes | None = None) -> None:
         relative = canvas.path.relative_to(self.vault).as_posix()
         path = self.inside(relative)
-        if path.is_symlink() or path.read_bytes() != canvas.data:
-            raise ProcessingError(f"{relative}: canvas changed during processing; refusing to overwrite it")
+        if path.is_symlink() or path.read_bytes() != (canvas.data if expected is None else expected):
+            action = "refusing to overwrite it" if expected is None else "obsolete LODs were kept"
+            raise ProcessingError(f"{relative}: canvas changed during processing; {action}")
 
     def validate_prepared(self, canvases: list[CanvasSnapshot]) -> None:
         self.log(MessageType.INFO, "Validating staged output and current vault inputs")
@@ -713,6 +738,76 @@ class Processor:
             self.stats.changed += 1
             self.log(MessageType.SUCCESS, f"Rewrote {relative}")
 
+    def obsolete_lods(self, canvases: list[CanvasSnapshot]) -> list[str]:
+        live_variants = {
+            variant.path
+            for manifest in self.rebuilt_manifests.values()
+            for asset in manifest.assets.values()
+            for variant in asset.variants
+        }
+        stale_canvases = self.manifests.keys() - self.rebuilt_manifests.keys()
+        obsolete = {self.manifest_relative(canvas) for canvas in stale_canvases}
+        if stale_canvases:
+            # Case-only renames can make an old and a new manifest share a path on disk.
+            live_folders = set()
+            for canvas in self.rebuilt_manifests:
+                folder = self.inside(self.manifest_relative(canvas)).parent
+                if folder.exists():
+                    info = folder.stat()
+                    live_folders.add((info.st_dev, info.st_ino))
+            for relative in obsolete:
+                folder = self.inside(relative).parent
+                if folder.exists():
+                    info = folder.stat()
+                    if (info.st_dev, info.st_ino) in live_folders:
+                        raise ProcessingError(f"old and rebuilt manifests share a directory on disk: {relative}")
+        root = self.inside(f"{self.lod_dir}/assets")
+        if root.exists():
+            for folder in root.iterdir():
+                if folder.is_symlink() or not folder.is_dir() or not re.fullmatch(r"[0-9a-f]{32}", folder.name):
+                    continue
+                for path in folder.iterdir():
+                    relative = path.relative_to(self.vault).as_posix()
+                    if re.fullmatch(r"[0-9]+\.webp", path.name) and path.is_file() and relative not in live_variants:
+                        self.inside(relative)
+                        obsolete.add(relative)
+        for canvas in canvases:
+            for node in canvas.raw.get("nodes", []):
+                background = node.get("background") if isinstance(node, dict) else None
+                if isinstance(background, str) and background in obsolete:
+                    relative = canvas.path.relative_to(self.vault).as_posix()
+                    raise ProcessingError(f"{relative}: canvas background still references {background}")
+        return sorted(obsolete)
+
+    def finish_rebuild(self, canvases: list[CanvasSnapshot], obsolete: list[str]) -> None:
+        if self.canvases() != [canvas.path for canvas in canvases]:
+            raise ProcessingError("canvas files changed during the rebuild; obsolete LODs were kept")
+        updated = {canvas.path for canvas in self.canvas_updates}
+        for canvas in canvases:
+            path = canvas.path.relative_to(self.vault).as_posix()
+            expected = self.staged_path(path).read_bytes() if canvas.path in updated else canvas.data
+            self.check_canvas_unchanged(canvas, expected)
+
+        self.log(MessageType.INFO, f"Removing {len(obsolete)} obsolete LOD file(s)")
+        for canvas, manifest in self.rebuilt_manifests.items():
+            prior = self.manifests.get(canvas)
+            if prior and prior.assets.keys() - manifest.assets.keys():
+                path = self.inside(self.manifest_relative(canvas))
+                atomic_write(path, json_bytes(manifest.to_json()))
+
+        root = self.vault / self.lod_dir
+        directories = set()
+        for relative in obsolete:
+            path = self.inside(relative)
+            path.unlink(missing_ok=True)
+            directories.update(parent for parent in path.parents if parent.is_relative_to(root) and parent != root)
+        for folder in sorted(directories, key=lambda path: (-len(path.parts), path)):
+            try:
+                folder.rmdir()
+            except OSError as exc:
+                if exc.errno not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
+                    raise
+
     def run(self) -> Stats:
         if not features.check("webp"):
             raise ProcessingError("Pillow was built without WebP support")
@@ -740,23 +835,32 @@ class Processor:
 
     def prepare_run(self) -> None:
         self.load_manifests()
+        if self.rebuild:
+            self.known.clear()
         canvases = self.canvases()
         self.log(MessageType.INFO, f"Found {len(canvases)} canvas file(s)")
         snapshots = []
+        selected = []
         for path in canvases:
+            relative = path.relative_to(self.vault).as_posix()
             try:
                 snapshot = self.read_canvas(path)
-                if snapshot is not None:
+                if snapshot is None:
+                    continue
+                eligible = self.select_canvas(relative, snapshot.raw)
+                if eligible:
+                    selected.append(snapshot)
+                if self.rebuild:
                     snapshots.append(snapshot)
             except (OSError, ValueError) as exc:
-                self.error(path.relative_to(self.vault).as_posix(), exc)
+                self.error(relative, exc)
         try:
-            self.prepare_images(snapshots)
+            self.prepare_images(selected)
         except (OSError, ValueError, BrokenProcessPool) as exc:
             self.error("image preparation", exc)
             self.log(MessageType.ERROR, "Preparation failed. No staged changes applied.")
             return
-        for snapshot in snapshots:
+        for snapshot in selected:
             try:
                 self.process_canvas(snapshot)
             except (OSError, ValueError) as exc:
@@ -764,11 +868,20 @@ class Processor:
         if self.stats.failed:
             self.log(MessageType.ERROR, "Preparation failed. No staged changes applied.")
             return
+        try:
+            obsolete = self.obsolete_lods(snapshots) if self.rebuild else []
+        except (OSError, ValueError) as exc:
+            self.error("planning LOD rebuild cleanup", exc)
+            return
         if self.dry_run:
+            if self.rebuild:
+                self.log(MessageType.INFO, f"Would remove {len(obsolete)} obsolete LOD file(s)")
+                for relative in obsolete:
+                    self.log(MessageType.DETAIL, f"Would remove {relative}")
             self.stats.changed = len(self.canvas_updates)
             return
         try:
-            self.validate_prepared(snapshots)
+            self.validate_prepared(snapshots if self.rebuild else selected)
         except (OSError, ValueError) as exc:
             self.error("validation", exc)
             self.log(MessageType.ERROR, "Validation failed. No staged changes applied.")
@@ -777,3 +890,9 @@ class Processor:
             self.apply_prepared()
         except (OSError, ValueError) as exc:
             self.error("applying staged output", exc)
+            return
+        if self.rebuild:
+            try:
+                self.finish_rebuild(snapshots, obsolete)
+            except (OSError, ValueError) as exc:
+                self.error("cleaning up obsolete LODs", exc)
