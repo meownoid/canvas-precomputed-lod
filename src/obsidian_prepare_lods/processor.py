@@ -8,19 +8,23 @@ import io
 import json
 import multiprocessing
 import os
+import posixpath
 import re
 import sys
 import tempfile
 import uuid
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from html import unescape
 from pathlib import Path, PurePosixPath
+from string import punctuation
 from typing import Any
+from urllib.parse import unquote
 
 from PIL import Image, ImageOps, features
 
@@ -33,6 +37,10 @@ DEFAULT_WORKERS = min(4, os.cpu_count() or 1)
 MIN_CANVAS_BYTES = 16 * 1024 * 1024
 MIN_IMAGE_BYTES = 512 * 1024
 RASTER_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".avif", ".gif"}
+NOTE_LINK = re.compile(
+    r"\[\[([^\]\r\n]+)\]\]|\]\(\s*|^[ \t]{0,3}\[[^\]\r\n]+\]:\s*",
+    re.MULTILINE,
+)
 
 
 class ProcessingError(ValueError):
@@ -69,6 +77,52 @@ def generated_path(path: str) -> bool:
 
 def raise_walk_error(error: OSError) -> None:
     raise error
+
+
+def note_link_targets(text: str) -> Iterator[str]:
+    """Conservative scan of wikilinks, inline destinations and reference definitions."""
+    for match in NOTE_LINK.finditer(text):
+        wiki = match.group(1)
+        if wiki is not None:
+            yield wiki.split("|", 1)[0].strip()
+            continue
+        start = match.end()
+        if text[start : start + 1] == "<":
+            end = text.find(">", start + 1)
+            if end != -1:
+                yield text[start + 1 : end]
+            continue
+        end, depth = start, 0
+        while end < len(text):
+            char = text[end]
+            if char == "\\" and end + 1 < len(text) and text[end + 1] in punctuation:
+                end += 2
+                continue
+            if char.isspace() or (char == ")" and depth == 0):
+                break
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            end += 1
+        yield text[start:end]
+
+
+def note_link_paths(target: str, note: str) -> Iterator[tuple[str, bool]]:
+    """Yield possible normalized paths; True allows Obsidian's shortest-path lookup."""
+    target = re.sub(r"\\([" + re.escape(punctuation) + r"])", r"\1", target)
+    # Keep both raw and HTML-entity-decoded forms; wiki paths can contain literal ampersands.
+    for raw in dict.fromkeys((target, unescape(target))):
+        path = re.split(r"[?#]", raw, maxsplit=1)[0]
+        if not path or path.startswith("//") or re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", path):
+            continue
+        for value in dict.fromkeys((path, unquote(path))):
+            if value.startswith("/"):
+                yield posixpath.normpath(value.lstrip("/")).casefold(), False
+            else:
+                yield posixpath.normpath(posixpath.join(posixpath.dirname(note), value)).casefold(), False
+                if not value.startswith(("./", "../")):
+                    yield posixpath.normpath(value).casefold(), True
 
 
 def json_bytes(value: Any, indent: str | int = 2) -> bytes:
@@ -738,6 +792,38 @@ class Processor:
             self.stats.changed += 1
             self.log(MessageType.SUCCESS, f"Rewrote {relative}")
 
+    def check_note_links(self, obsolete: list[str]) -> None:
+        variants = {path.casefold(): path for path in obsolete if generated_path(path)}
+        if not variants:
+            return
+        # A shortest-path link may be ambiguous (e.g. [[500.webp]]). Refuse rather than guess.
+        suffixes: dict[str, str] = {}
+        for path, relative in variants.items():
+            parts = path.split("/")
+            for offset in range(len(parts)):
+                suffixes.setdefault("/".join(parts[offset:]), relative)
+        for folder, dirs, files in os.walk(self.vault, onerror=raise_walk_error, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink())
+            for name in sorted(files):
+                if not name.lower().endswith(".md") or name.startswith("."):
+                    continue
+                path = Path(folder) / name
+                note = path.relative_to(self.vault).as_posix()
+                if path.is_symlink() or not self.inside(note).is_file():
+                    raise ProcessingError(f"{note}: cannot safely scan Markdown note; obsolete LODs were kept")
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError) as exc:
+                    raise ProcessingError(f"{note}: cannot scan Markdown note: {exc}; obsolete LODs were kept") from exc
+                for target in note_link_targets(text):
+                    for candidate, shortest in note_link_paths(target, note):
+                        linked = (suffixes if shortest else variants).get(candidate)
+                        if linked is not None:
+                            raise ProcessingError(
+                                f"{note}: link {target!r} may reference obsolete LOD {linked}; "
+                                "relink to a non-generated attachment before rebuilding; obsolete LODs were kept"
+                            )
+
     def obsolete_lods(self, canvases: list[CanvasSnapshot]) -> list[str]:
         live_variants = {
             variant.path
@@ -777,7 +863,9 @@ class Processor:
                 if isinstance(background, str) and background in obsolete:
                     relative = canvas.path.relative_to(self.vault).as_posix()
                     raise ProcessingError(f"{relative}: canvas background still references {background}")
-        return sorted(obsolete)
+        planned = sorted(obsolete)
+        self.check_note_links(planned)
+        return planned
 
     def finish_rebuild(self, canvases: list[CanvasSnapshot], obsolete: list[str]) -> None:
         if self.canvases() != [canvas.path for canvas in canvases]:
@@ -788,6 +876,7 @@ class Processor:
             expected = self.staged_path(path).read_bytes() if canvas.path in updated else canvas.data
             self.check_canvas_unchanged(canvas, expected)
 
+        self.check_note_links(obsolete)
         self.log(MessageType.INFO, f"Removing {len(obsolete)} obsolete LOD file(s)")
         for canvas, manifest in self.rebuilt_manifests.items():
             prior = self.manifests.get(canvas)

@@ -64,7 +64,9 @@ obsidian-prepare-lods /path/to/vault --rebuild --dry-run
 obsidian-prepare-lods /path/to/vault --rebuild
 ```
 
-Rebuild uses the old manifests to find the original images. It removes obsolete files after applying the new LODs and canvas updates. Keep Obsidian closed and sync paused throughout the rebuild. Older canvas backups and links that point directly to removed LODs may require a pre-rebuild vault backup.
+Rebuild uses the old manifests to find the original images. It removes obsolete files after applying the new LODs and canvas updates. Keep Obsidian closed and sync paused throughout the rebuild. Rebuild refuses cleanup if a visible Markdown note contains a link or embed that may target a WebP scheduled for deletion. This check also runs in dry runs and immediately before cleanup. Relink to the original image (or copy the preview outside the LOD folder and relink to the copy), then retry. Shortest-path links (such as `[[500.webp]]`) and link-like examples in code or comments may cause conservative refusals. The scan recognizes local Markdown destinations and Obsidian wikilinks, not a full Obsidian link resolver; hidden files/folders, symlinked directories, external URLs, plugin-generated links, and embedded HTML are outside its scope. Symlinked or unreadable notes in the scanned tree block cleanup.
+
+A blocker during planning leaves the vault unchanged; a blocker after applying staged updates keeps obsolete files and historical mappings, but canvases may already have changed. The repeated scan does not lock the vault against concurrent edits. Historical canvas backups (`.canvas-lod-backups/`) are intentionally not cleanup roots. Restoring one may require a pre-rebuild vault backup containing the removed LODs and manifests.
 
 Exit codes: `0` success, `1` processing errors, `2` invalid arguments/setup.
 

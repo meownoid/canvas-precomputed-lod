@@ -9,6 +9,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 from PIL import Image
 
@@ -369,6 +370,151 @@ class ProcessorTests(unittest.TestCase):
         self.assertEqual((stats.changed, stats.failed), (1, 1))
         self.assertTrue(old_variant.is_file())
         self.assertEqual(len(self.manifest()["assets"]), 2)
+
+    def test_rebuild_refuses_markdown_links_to_obsolete_variants_without_writes(self):
+        self.image(size=(80, 40))
+        canvas = self.canvas()
+        lod_dir = "Media/LOD (old)"
+        options = {"lod_dir": lod_dir, "workers": 1}
+        self.run_processor(settings=lod.Settings((8, 16, 32)), **options)
+        old = json.loads(canvas.read_bytes())["nodes"][0]["file"]
+        note = self.vault / "Notes" / "Note.MD"
+        note.parent.mkdir()
+        relative = "../" + old
+        short = "/".join(old.split("/")[-2:])
+        escaped = quote(relative, safe="/()").replace("(", r"\(").replace(")", r"\)")
+        entity_encoded = quote(relative).replace("/", "&#47;")
+        links = [
+            f"![[{old}|200]]",
+            f"[[{short}#anchor|Preview]]",
+            f"[[{Path(old).name}]]",
+            f'![Preview]({quote(relative)} "title")',
+            f"[Preview](<{relative}>)",
+            f"[Preview]({escaped})",
+            f"[Preview]({entity_encoded})",
+            f"[Preview]({quote('/' + old)}#fragment)",
+            f"[Preview](<{old.upper()}>)",
+            f"[Preview][ref]\n\n[ref]: <{old}>",
+        ]
+        for link in links:
+            with self.subTest(link=link):
+                note.write_text(link, encoding="utf-8")
+                initial = self.snapshot()
+                for dry_run in (True, False):
+                    self.messages.clear()
+                    _, stats = self.run_processor(
+                        settings=lod.Settings((10, 20, 40)), **options, rebuild=True, dry_run=dry_run
+                    )
+                    self.assertEqual((stats.changed, stats.failed), (0, 1))
+                    self.assertEqual(self.snapshot(), initial)
+                    self.assertTrue(any("Notes/Note.MD" in message and old in message for _, message in self.messages))
+
+        # Ordinary processing retains old outputs and is not subject to the guard.
+        _, normal = self.run_processor(settings=lod.Settings((10, 20, 40)), **options)
+        self.assertEqual(normal.failed, 0)
+        self.assertTrue((self.vault / old).is_file())
+
+    def test_rebuild_live_and_unrelated_links_do_not_block_historical_cleanup(self):
+        self.image(size=(80, 40))
+        canvas = self.canvas()
+        options = {"settings": lod.Settings((8, 16, 32)), "workers": 1}
+        self.run_processor(**options)
+        old = json.loads(canvas.read_bytes())["nodes"][0]["file"]
+        self.run_processor(settings=lod.Settings((10, 20, 40)), workers=1)
+        live = json.loads(canvas.read_bytes())["nodes"][0]["file"]
+        (self.vault / "Note.md").write_text(
+            f"![[{live}]]\n[unrelated](./other/{Path(old).name})\n[external](https://example.org/{old})\n",
+            encoding="utf-8",
+        )
+        historical = self.vault / ".canvas-lod-backups" / "older"
+        historical.mkdir()
+        backup_note = historical / "Note.md"
+        backup_note.write_text(f"![[{old}]]", encoding="utf-8")
+        backup = backup_note.read_bytes()
+        initial = self.snapshot()
+        options = {"settings": lod.Settings((10, 20, 40)), "workers": 1, "rebuild": True}
+        with patch.object(lod, "atomic_write", side_effect=AssertionError("unexpected write")):
+            _, stats = self.run_processor(**options, dry_run=True)
+        self.assertEqual(stats.failed, 0)
+        self.assertEqual(self.snapshot(), initial)
+
+        _, stats = self.run_processor(**options)
+        self.assertEqual(stats.failed, 0)
+        self.assertFalse((self.vault / old).exists())
+        self.assertTrue((self.vault / live).is_file())
+        self.assertEqual(backup_note.read_bytes(), backup)
+
+    def test_rebuild_keeps_obsolete_variants_and_provenance_if_note_changes_during_apply(self):
+        self.image(size=(80, 40))
+        canvas = self.canvas()
+        self.run_processor(settings=lod.Settings((8, 16, 32)), workers=1)
+        old_assets = self.manifest()["assets"]
+        old_variants = [v["path"] for asset in old_assets.values() for v in asset["variants"]]
+        old = json.loads(canvas.read_bytes())["nodes"][0]["file"]
+        note = self.vault / "Note.md"
+        note.write_text("No links yet", encoding="utf-8")
+
+        def log(kind, message):
+            if kind is MessageType.SUCCESS and message.startswith("Rewrote "):
+                note.write_text(f"![[{old}]]", encoding="utf-8")
+
+        options = {"settings": lod.Settings((10, 20, 40)), "workers": 1, "rebuild": True}
+        _, stats = self.run_processor(**options, log=log)
+        self.assertEqual((stats.changed, stats.failed), (1, 1))
+        self.assertTrue(all((self.vault / variant).is_file() for variant in old_variants))
+        self.assertEqual(len(self.manifest()["assets"]), 2)
+        for key, asset in old_assets.items():
+            self.assertEqual(self.manifest()["assets"][key], asset)
+
+        note.unlink()
+        _, stats = self.run_processor(**options)
+        self.assertEqual(stats.failed, 0)
+        self.assertEqual(len(self.manifest()["assets"]), 1)
+        self.assertTrue(all(not (self.vault / variant).exists() for variant in old_variants))
+
+    def test_rebuild_protects_stale_manifest_and_fails_closed_on_note_read_error(self):
+        self.image(size=(80, 40))
+        canvas = self.canvas()
+        self.run_processor(settings=lod.Settings((8, 16, 32)), workers=1)
+        old = json.loads(canvas.read_bytes())["nodes"][0]["file"]
+        canvas.unlink()
+        manifest = self.vault / "attachments/lod/canvases/Boards/Board.canvas/lod.json"
+        note = self.vault / "Note.md"
+        for content in (f"[[{old}]]".encode(), b"\xff"):
+            note.write_bytes(content)
+            initial = self.snapshot()
+            _, stats = self.run_processor(rebuild=True, workers=1)
+            self.assertEqual((stats.changed, stats.failed), (0, 1))
+            self.assertTrue(manifest.is_file())
+            self.assertEqual(self.snapshot(), initial)
+        note.unlink()
+        _, stats = self.run_processor(rebuild=True, workers=1)
+        self.assertEqual(stats.failed, 0)
+        self.assertFalse(manifest.exists())
+
+    def test_rebuild_refuses_note_scan_failure(self):
+        relative = f"attachments/lod/assets/{'0' * 32}/500.webp"
+        orphan = self.vault / relative
+        orphan.parent.mkdir(parents=True)
+        orphan.write_bytes(b"orphan")
+
+        processor = self.processor(rebuild=True)
+        original_walk = lod.os.walk
+
+        walked = False
+
+        def failing_walk(path, **kwargs):
+            nonlocal walked
+            if path == processor.vault and walked:
+                kwargs["onerror"](PermissionError("simulated note walk error"))
+            if path == processor.vault:
+                walked = True
+            return original_walk(path, **kwargs)
+
+        with patch.object(lod.os, "walk", side_effect=failing_walk):
+            stats = processor.run()
+        self.assertEqual(stats.failed, 1)
+        self.assertTrue(orphan.is_file())
 
     def test_shared_original_and_equal_basenames(self):
         self.image("one/photo.png")
