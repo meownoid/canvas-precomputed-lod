@@ -82,6 +82,19 @@ class CLITests(unittest.TestCase):
             self.assertEqual(main([vault, "--rebuild"]), 0)
             self.assertFalse(obsolete.parent.exists())
 
+    def test_rebuild_flag_refuses_linked_orphan_even_in_dry_run(self):
+        with tempfile.TemporaryDirectory() as vault, patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            relative = f"attachments/lod/assets/{'0' * 32}/500.webp"
+            obsolete = Path(vault) / relative
+            obsolete.parent.mkdir(parents=True)
+            obsolete.write_bytes(b"abandoned output")
+            (Path(vault) / "Note.md").write_text(f"![[{relative}]]", encoding="utf-8")
+            self.assertEqual(main([vault, "--rebuild", "--dry-run"]), 1)
+            self.assertEqual(main([vault, "--rebuild"]), 1)
+            self.assertNotIn("Would remove", stdout.getvalue())
+            self.assertIn("Note.md", stdout.getvalue())
+            self.assertTrue(obsolete.is_file())
+
     def test_dry_run_color_modes(self):
         with tempfile.TemporaryDirectory() as vault:
             for mode in ("auto", "always", "never"):
