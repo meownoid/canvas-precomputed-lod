@@ -388,7 +388,7 @@ class ProcessorTests(unittest.TestCase):
             f"![[{old}|200]]",
             f"[[{short}#anchor|Preview]]",
             f"[[{Path(old).name}]]",
-            f"![Preview]({quote(relative)} \"title\")",
+            f'![Preview]({quote(relative)} "title")',
             f"[Preview](<{relative}>)",
             f"[Preview]({escaped})",
             f"[Preview]({entity_encoded})",
@@ -423,8 +423,7 @@ class ProcessorTests(unittest.TestCase):
         self.run_processor(settings=lod.Settings((10, 20, 40)), workers=1)
         live = json.loads(canvas.read_bytes())["nodes"][0]["file"]
         (self.vault / "Note.md").write_text(
-            f"![[{live}]]\n[unrelated](./other/{Path(old).name})\n"
-            f"[external](https://example.org/{old})\n",
+            f"![[{live}]]\n[unrelated](./other/{Path(old).name})\n[external](https://example.org/{old})\n",
             encoding="utf-8",
         )
         historical = self.vault / ".canvas-lod-backups" / "older"
@@ -506,9 +505,9 @@ class ProcessorTests(unittest.TestCase):
 
         def failing_walk(path, **kwargs):
             nonlocal walked
-            if path == self.vault and walked:
+            if path == processor.vault and walked:
                 kwargs["onerror"](PermissionError("simulated note walk error"))
-            if path == self.vault:
+            if path == processor.vault:
                 walked = True
             return original_walk(path, **kwargs)
 
